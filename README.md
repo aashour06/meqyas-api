@@ -10,7 +10,7 @@
 
 This repository provides a **single unified FastAPI application** that concurrently serves two production machine learning models:
 1. **Model 1: Machine Telemetry Anomaly Detector ([`model/IsolationForest_Model.joblib`](file:///D:/meqyas_api/model/IsolationForest_Model.joblib))**: An unsupervised Isolation Forest pipeline monitoring machine operational states, production cycles, and power surges with dynamic continuous scoring ($0\%–100\%$).
-2. **Model 2: Predictive Power Factor Risk Forecaster ([`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl))**: A supervised 3-stage tuned XGBoost pipeline predicting the risk of facility Power Factor falling below `0.90` within an advance **3-hour window**.
+2. **Model 2: Predictive Power Factor Risk Forecaster ([`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl))**: A supervised 3-stage `TimeSeriesSplit`-tuned XGBoost pipeline using 20 engineered electrical and temporal lag/rolling features to predict the risk of facility Power Factor falling below `0.90` within an advance **3-hour window** (tuned $F_{1.5}$ threshold: `0.28`).
 
 Both models are loaded into memory once during application startup via FastAPI's **Lifespan** mechanism, eliminating per-request loading latency and ensuring high-throughput inference.
 
@@ -57,7 +57,7 @@ flowchart TD
 
     subgraph Research & Training Notebooks
         NB1["meqyas.ipynb<br>• Machine State EDA & Outlier Scoring<br>• Isolation Forest Training"]
-        NB2["power_notebook.ipynb<br>• Meter Encoding & Data Cleansing<br>• 3-Hour Lookahead Target<br>• 3-Stage XGBoost GridSearch"]
+        NB2["power_notebook.ipynb<br>• Meter Encoding & Data Cleansing<br>• 3-Hour Lookahead Target & PF Lag Features<br>• TimeSeriesSplit 3-Stage XGBoost Tuning"]
         DS1 --> NB1
         DS2 --> NB2
     end
@@ -122,21 +122,26 @@ flowchart TD
 ```
 meqyas_api/
 ├── data/
+│   ├── processed/
+│   │   └── power_factor.csv            # Cleaned & feature-engineered power factor dataset
 │   └── raw/
-│       ├── Power_data/             # 79 daily industrial power monitor files (.xlsx)
+│       ├── Power_data/                 # 79 daily industrial power monitor files (.xlsx)
 │       └── company_A_labelled_subset.csv # Multi-machine production & power telemetry
 ├── model/
-│   ├── final_model.pkl             # Trained XGBoost pipeline (ColumnTransformer + XGBClassifier)
-│   ├── preprocessor.pkl            # Preprocessing ColumnTransformer configuration
-│   └── IsolationForest_Model.joblib # Trained Isolation Forest pipeline
+│   ├── final_model.pkl                 # Trained XGBoost bundle ({pipeline, threshold, features})
+│   ├── preprocessor.pkl                # 20-feature Preprocessing ColumnTransformer
+│   └── IsolationForest_Model.joblib    # Trained Isolation Forest pipeline
 ├── notebook/
-│   ├── meqyas.ipynb                # Research Notebook 1: Isolation Forest machine anomaly detection
-│   └── power_notebook.ipynb        # Research Notebook 2: 3-Phase power cleaning & XGBoost tuning
-├── main.py                         # Unified FastAPI application integrating both ML models
-├── predict.py                      # Standalone CLI tool for machine telemetry batch prediction
-├── test_api.py                     # Comprehensive automated test suite for both ML models
-├── requirements.txt                # Pinned production package dependencies
-└── README.md                       # Comprehensive system documentation
+│   ├── meqyas.ipynb                    # Research Notebook 1: Isolation Forest machine anomaly detection
+│   └── power_notebook.ipynb            # Research Notebook 2: 3-Phase power cleaning & XGBoost tuning
+├── app.py                              # Vercel serverless entry point exporting FastAPI `app`
+├── main.py                             # Unified FastAPI application integrating both ML models
+├── predict.py                          # Standalone CLI tool for machine telemetry batch prediction
+├── test_api.py                         # Comprehensive automated test suite for both ML models
+├── requirements.txt                    # Pinned production package dependencies
+├── vercel.json                         # Vercel serverless function configuration
+├── .vercelignore                       # Vercel deployment bundle exclusion rules
+└── README.md                           # Comprehensive system documentation
 ```
 
 ---
@@ -148,10 +153,11 @@ meqyas_api/
 | **Primary File** | [`model/IsolationForest_Model.joblib`](file:///D:/meqyas_api/model/IsolationForest_Model.joblib) | [`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl) |
 | **Training Notebook** | [`notebook/meqyas.ipynb`](file:///D:/meqyas_api/notebook/meqyas.ipynb) | [`notebook/power_notebook.ipynb`](file:///D:/meqyas_api/notebook/power_notebook.ipynb) |
 | **Framework** | Scikit-Learn 1.9.1 (`Pipeline`, `ColumnTransformer`) | XGBoost 3.4.1 & Scikit-Learn 1.9.1 (`Pipeline`) |
-| **Algorithm** | Isolation Forest (`n_estimators=100`, `contamination=0.01`) | XGBoost Classifier (`n_estimators=800`, `lr=0.03`, `max_depth=5`) |
-| **Learning Paradigm**| Unsupervised Anomaly Detection | Supervised Binary Classification |
-| **Target Variable** | Decision boundary outlier score (`1` = normal, `-1` = anomaly) | Binary ($0/1$): Will $PF < 0.90$ within the next 3 hours? |
-| **Input Features** | `asset`, `status`, `product`, `items`, `power_avg`, `alarm` | 12 features: 3-phase $V$, $I$, $P$, $Q$, $PF$, $Freq$, $hour$, $Q/P$ ratio |
+| **Algorithm** | Isolation Forest (`n_estimators=100`, `contamination=0.01`) | XGBoost Classifier (`n_estimators=300`, `learning_rate=0.01`, `max_depth=4`, `min_child_weight=10`, `subsample=0.9`, `colsample_bytree=0.8`, `scale_pos_weight≈3.63`) |
+| **Learning Paradigm**| Unsupervised Anomaly Detection | Supervised Binary Classification (Time-Series CV) |
+| **Target Variable** | Decision boundary outlier score (`1` = normal, `-1` = anomaly) | Binary ($0/1$): Will $PF < 0.90$ for 3 consecutive readings within the next 3 hours? |
+| **Input Features** | `asset`, `status`, `product`, `items`, `power_avg`, `alarm` | 20 features: 12 base (3-phase $V$, $I$, $P$, $Q$, $PF$, $Freq$, $hour$, $Q/P$ ratio) + 8 temporal PF features (`pf_lag1`, `pf_lag2`, `pf_lag3`, `pf_lag6`, `pf_roll_mean6`, `pf_roll_min6`, `low_count6`, `pf_delta`) |
+| **Decision Threshold** | `50.0%` dynamic anomaly score | `0.28` ($F_{1.5}$-tuned OOF threshold saved in `final_model.pkl`; `0.50` default in `main.py`) |
 | **Primary Use Case** | Machine idling waste, motor wear, and sensor faults | Utility penalty avoidance & automated capacitor bank dispatch |
 
 ---
@@ -171,15 +177,29 @@ The **Isolation Forest** pipeline operates on machine operational telemetry:
 
 ### Model 2: Predictive Power Factor Risk Model (XGBoost)
 
-The **Final Model** predicts whether a facility's power factor is at risk of falling below **0.90** within **3 hours**:
-- **Preprocessing Pipeline**:
-  - `num`: `SimpleImputer(strategy='median')` followed by `StandardScaler` across 10 numerical features (`volt_A`, `volt_B`, `volt_C`, `I_A`, `I_B`, `I_C`, `Total_Active_Power`, `Total_Reactive_Power`, `Total_Power_Factor`, `Freq`).
+The **Final Model** predicts whether a facility's power factor is at risk of falling below **0.90** for 3 consecutive readings within **3 hours** (`18` steps at 10-minute sampling intervals, `180 ± 15` minutes):
+- **Data Cleaning & Validation Filters**:
+  - Meter offset decoding (`PF_actual = Total_Power_Factor - 1`) and physics cross-check (`|PF_actual - PF_calc| <= 0.05`).
+  - Sensor spike & low-load filtering: `volt_A` in `[90, 150] V`, `Freq` in `(55, 65) Hz`, `apparent_power >= 0.02`, and `Total_Active_Power > 0.001`.
+- **Temporal Feature Engineering (20 Features)**:
+  - **12 Base Features**: `hour`, `volt_A`, `volt_B`, `volt_C`, `I_A`, `I_B`, `I_C`, `Total_Active_Power`, `Total_Reactive_Power`, `Total_Power_Factor`, `Freq`, `Q_P_ratio`.
+  - **8 Lag & Rolling PF Features** (computed per file window): `pf_lag1`, `pf_lag2`, `pf_lag3`, `pf_lag6`, `pf_roll_mean6`, `pf_roll_min6`, `low_count6`, `pf_delta`.
+- **Preprocessing Pipeline ([`model/preprocessor.pkl`](file:///D:/meqyas_api/model/preprocessor.pkl))**:
+  - `num`: `SimpleImputer(strategy='median')` followed by `StandardScaler` across 18 numerical features (`volt_A`, `volt_B`, `volt_C`, `I_A`, `I_B`, `I_C`, `Total_Active_Power`, `Total_Reactive_Power`, `Total_Power_Factor`, `Freq`, `pf_lag1`, `pf_lag2`, `pf_lag3`, `pf_lag6`, `pf_roll_mean6`, `pf_roll_min6`, `low_count6`, `pf_delta`).
   - `pass`: `SimpleImputer(strategy='median')` on `Q_P_ratio` and `hour`.
-- **Smart Hardware Preprocessing**:
+- **Time-Series Training & Performance**:
+  - Chronological 80/20 split with a 3-hour gap (`X_train`: `19,563` rows, `21.6%` positive; `X_test`: `4,896` rows, `45.6%` positive).
+  - 3-stage `GridSearchCV` with `TimeSeriesSplit(n_splits=5, gap=18)` optimizing `average_precision`, plus out-of-fold threshold tuning via $F_{1.5}$-score (`best_threshold = 0.28`).
+  - Holdout test performance at threshold `0.28`: **Test F1-Score = `0.739`** (`Low PF`: precision `0.69`, recall `0.79`; `Normal PF`: precision `0.80`, recall `0.71`; overall accuracy `0.75`).
+  - Saved bundle in [`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl) exports `{'pipeline', 'threshold', 'features'}`.
+- **Smart Hardware Preprocessing (FastAPI Runtime)**:
   - **Meter Offset (+1) Auto-Decoding**: Meter-encoded values ($1.0–2.0$) or physical values ($0.0–1.0$) are normalized automatically.
   - **Auto Hour Derivation**: Parsed from `Timestamp` or inferred from clock time.
   - **Auto $Q/P$ Ratio**: Automatically computed as $Q / (|P| + 10^{-9})$ if omitted.
   - **Hardware Aliases**: Direct support for meter abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`).
+
+> [!WARNING]
+> **API Schema Sync Notice**: [`main.py`](file:///D:/meqyas_api/main.py) (`POWER_REQUIRED_FEATURES`) currently constructs only the 12 base features with `DEFAULT_POWER_THRESHOLD = 0.50`, whereas the retrained [`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl) expects all **20 features** (including the 8 temporal PF lag/rolling columns) and uses `threshold = 0.28`. Until [`main.py`](file:///D:/meqyas_api/main.py) is updated to compute or accept the 8 temporal PF features, `/power/predict*` endpoints will fail inference against the updated `final_model.pkl`.
 
 ---
 
@@ -520,24 +540,35 @@ Both models can be used directly in Python without running an ASGI server:
 import joblib
 import pandas as pd
 
-# Load final_model pipeline
+# Load final_model bundle ({'pipeline', 'threshold', 'features'})
 saved = joblib.load("model/final_model.pkl")
-pipeline = saved["pipeline"] if isinstance(saved, dict) else saved
+pipeline = saved["pipeline"]
+threshold = saved["threshold"]   # 0.28
+features = saved["features"]     # 20 ordered features
 
-# 12 expected features in exact order
+# 20 expected features (12 base telemetry + 8 temporal PF lag/rolling features)
 sample = pd.DataFrame([{
     "hour": 14,
     "volt_A": 126.8, "volt_B": 125.4, "volt_C": 126.2,
     "I_A": 0.35, "I_B": 0.42, "I_C": 0.21,
     "Total_Active_Power": 0.087,
     "Total_Reactive_Power": 0.010,
-    "Total_Power_Factor": 1.95,  # Decoded meter scale
+    "Total_Power_Factor": 1.95,  # Meter-encoded scale (actual PF + 1.0)
     "Freq": 60.0,
-    "Q_P_ratio": 0.010 / (abs(0.087) + 1e-9)
-}])
+    "Q_P_ratio": 0.010 / (abs(0.087) + 1e-9),
+    "pf_lag1": 0.95,
+    "pf_lag2": 0.95,
+    "pf_lag3": 0.95,
+    "pf_lag6": 0.94,
+    "pf_roll_mean6": 0.948,
+    "pf_roll_min6": 0.94,
+    "low_count6": 0,
+    "pf_delta": 0.0,
+}], columns=features)
 
 prob_low_pf = float(pipeline.predict_proba(sample)[0][1])
-print(f"Low PF Risk Probability: {prob_low_pf:.2%}")
+is_risk = prob_low_pf >= threshold
+print(f"Low PF Risk Probability: {prob_low_pf:.2%} (Threshold: {threshold:.2f}, Risk: {is_risk})")
 ```
 
 ### Direct Prediction with Isolation Forest Pipeline:
@@ -586,23 +617,22 @@ python predict.py --top 20 --threshold 50.0
 
 ## Automated Testing Suite
 
-The comprehensive automated test suite in [`test_api.py`](file:///D:/meqyas_api/test_api.py) executes 18 end-to-end integration tests validating both models, error handling, batch predictions, and file uploads:
+The automated test suite in [`test_api.py`](file:///D:/meqyas_api/test_api.py) defines 18 end-to-end integration tests covering both models, error handling, batch predictions, and file uploads:
 
 ```bash
-# Run all 18 automated integration tests
+# Run the automated integration test suite
 python test_api.py
 ```
 
-### Verified Test Cases:
-1. Both `IsolationForest_Model.joblib` and `final_model.pkl` pipelines load during lifespan initialization without conflicts.
-2. Root (`GET /`) and Health (`GET /health`) probes return overall `"healthy"` status and per-model diagnostics.
-3. Machine normal, active alarm (`alarm=1`), text status (`status="alarm"`), and power surge conditions.
-4. Continuous dynamic anomaly scoring with proportional severity scaling.
-5. Power factor physical scale ($0.0–1.0$), meter scale ($1.0–2.0$), and hardware abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`).
-6. Custom probability decision threshold behavior.
-7. Real multi-row Excel power monitor upload (`data/raw/Power_data/Monitor_Fri_Aug_09_2024.xlsx`).
-8. Full CSV machine dataset upload prediction (`data/raw/company_A_labelled_subset.csv`).
-9. Request schema validation errors (HTTP 422 for missing required fields) and empty batch rejection (HTTP 400).
+### Test Coverage & Current Status:
+- **Tests 1–11 (System Health & Model 1 — Passing)**:
+  1. Both `IsolationForest_Model.joblib` and `final_model.pkl` load during startup without conflicts.
+  2. Root (`GET /`) and Health (`GET /health`) probes return `"healthy"` status and per-model diagnostics.
+  3. Machine normal, active alarm (`alarm=1`), text status (`status="alarm"`), interrupted (`status=3`), and power surge conditions.
+  4. Continuous dynamic anomaly scoring with proportional severity scaling, batch prediction, full CSV upload (`data/raw/company_A_labelled_subset.csv`), and HTTP 422 validation errors.
+- **Tests 12–18 (Model 2 — Pending API Schema Update)**:
+  - Cover physical PF scale ($0.0–1.0$), meter scale ($1.0–2.0$), hardware abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`), custom thresholds, batch prediction, Excel upload (`data/raw/Power_data/Monitor_Fri_Aug_09_2024.xlsx`), and HTTP 422 validation errors.
+  - Currently fail starting at Test 12 because [`main.py`](file:///D:/meqyas_api/main.py) still passes 12 features while the retrained `final_model.pkl` requires 20 features.
 
 ---
 
