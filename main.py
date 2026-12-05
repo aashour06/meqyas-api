@@ -55,7 +55,18 @@ DEFAULT_ANOMALY_THRESHOLD = DEFAULT_MACHINE_THRESHOLD  # Backward compatibility 
 MAX_RATED_POWER_KW = 10.0
 
 # Model 2 (XGBoost Power Factor) Constants
-DEFAULT_POWER_THRESHOLD = 0.50
+DEFAULT_POWER_THRESHOLD = 0.28
+POWER_PF_FAULT_LIMIT = 0.90
+POWER_TEMPORAL_FEATURES = [
+    "pf_lag1",
+    "pf_lag2",
+    "pf_lag3",
+    "pf_lag6",
+    "pf_roll_mean6",
+    "pf_roll_min6",
+    "low_count6",
+    "pf_delta",
+]
 POWER_REQUIRED_FEATURES = [
     "hour",
     "volt_A",
@@ -69,6 +80,7 @@ POWER_REQUIRED_FEATURES = [
     "Total_Power_Factor",
     "Freq",
     "Q_P_ratio",
+    *POWER_TEMPORAL_FEATURES,
 ]
 
 
@@ -88,6 +100,8 @@ class ModelContainer:
     power_model: Any = None
     power_model_path: Optional[Path] = None
     power_model_error: Optional[str] = None
+    power_model_threshold: float = DEFAULT_POWER_THRESHOLD
+    power_model_features: List[str] = list(POWER_REQUIRED_FEATURES)
 
 
 model_container = ModelContainer()
@@ -114,7 +128,7 @@ def load_isolation_forest(path: Path = ISOLATION_FOREST_FILE) -> Any:
 
 
 def load_power_model(path: Path = POWER_MODEL_FILE) -> Any:
-    """Load the trained XGBoost Power Factor pipeline from model directory."""
+    """Load the trained XGBoost Power Factor pipeline and metadata from model directory."""
     if not path.exists():
         err = f"Power Factor model file not found: {path}"
         model_container.power_model_error = err
@@ -124,12 +138,27 @@ def load_power_model(path: Path = POWER_MODEL_FILE) -> Any:
     loaded_obj = joblib.load(path)
     elapsed = time.perf_counter() - t0
 
-    pipeline = loaded_obj.get("pipeline", loaded_obj) if isinstance(loaded_obj, dict) else loaded_obj
-    print(f"[INFO] Loaded XGBoost Power Factor model '{path.name}' in {elapsed:.3f}s from {path}")
+    if isinstance(loaded_obj, dict):
+        pipeline = loaded_obj.get("pipeline", loaded_obj)
+        raw_threshold = loaded_obj.get("threshold", DEFAULT_POWER_THRESHOLD)
+        threshold = float(raw_threshold) if isinstance(raw_threshold, (int, float)) else DEFAULT_POWER_THRESHOLD
+        raw_features = loaded_obj.get("features")
+        features = list(raw_features) if raw_features else list(POWER_REQUIRED_FEATURES)
+    else:
+        pipeline = loaded_obj
+        threshold = DEFAULT_POWER_THRESHOLD
+        features = list(POWER_REQUIRED_FEATURES)
+
+    print(
+        f"[INFO] Loaded XGBoost Power Factor model '{path.name}' "
+        f"({len(features)} features, threshold={threshold:.2f}) in {elapsed:.3f}s from {path}"
+    )
 
     model_container.power_model = pipeline
     model_container.power_model_path = path
     model_container.power_model_error = None
+    model_container.power_model_threshold = threshold
+    model_container.power_model_features = features
     return pipeline
 
 
@@ -188,6 +217,18 @@ def get_power_factor_model() -> Any:
                 detail=f"Power Factor prediction model is unavailable: {exc}",
             )
     return model_container.power_model
+
+
+def get_power_threshold(override: Optional[float] = None) -> float:
+    """Return explicit threshold override or loaded Power Factor model threshold."""
+    if override is not None:
+        return float(override)
+    return float(model_container.power_model_threshold)
+
+
+def get_power_features() -> List[str]:
+    """Return ordered feature names expected by the loaded Power Factor model."""
+    return list(model_container.power_model_features or POWER_REQUIRED_FEATURES)
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +423,15 @@ class PowerReading(BaseModel):
     hour: Optional[int] = Field(None, description="Hour of day (0-23). Auto-derived if omitted", examples=[14])
     Timestamp: Optional[str] = Field(None, description="ISO timestamp string (e.g. '2024-08-06 14:00:00')", examples=["2024-08-06 14:00:00"])
     Q_P_ratio: Optional[float] = Field(None, description="Reactive/Active power ratio (auto-computed if omitted)")
-    threshold: Optional[float] = Field(DEFAULT_POWER_THRESHOLD, description="Decision threshold (default 0.50)", examples=[0.50])
+    pf_lag1: Optional[float] = Field(None, description="Previous step Power Factor (0.0-1.0 or meter 1.0-2.0); defaults to current PF if omitted")
+    pf_lag2: Optional[float] = Field(None, description="2-step lag Power Factor; defaults to current PF if omitted")
+    pf_lag3: Optional[float] = Field(None, description="3-step lag Power Factor; defaults to current PF if omitted")
+    pf_lag6: Optional[float] = Field(None, description="6-step lag Power Factor; defaults to current PF if omitted")
+    pf_roll_mean6: Optional[float] = Field(None, description="6-step rolling mean Power Factor; defaults to current PF if omitted")
+    pf_roll_min6: Optional[float] = Field(None, description="6-step rolling minimum Power Factor; defaults to current PF if omitted")
+    low_count6: Optional[float] = Field(None, description="Count of PF < 0.90 readings in last 6 steps; auto-derived if omitted")
+    pf_delta: Optional[float] = Field(None, description="PF change from previous step (PF - pf_lag1); auto-computed if omitted")
+    threshold: Optional[float] = Field(None, description="Decision threshold (defaults to model threshold, e.g. 0.28)", examples=[0.28])
 
 
 class PowerPredictionResponse(BaseModel):
@@ -400,7 +449,7 @@ class PowerPredictionResponse(BaseModel):
 class PowerBatchRequest(BaseModel):
     """Batch prediction request for multiple power telemetry readings."""
     readings: List[PowerReading] = Field(..., min_length=1, description="List of power telemetry readings")
-    threshold: Optional[float] = Field(DEFAULT_POWER_THRESHOLD, description="Decision threshold applied across batch")
+    threshold: Optional[float] = Field(None, description="Decision threshold applied across batch (defaults to model threshold)")
 
 
 class PowerBatchResponse(BaseModel):
@@ -673,9 +722,27 @@ def evaluate_anomaly(
 # ---------------------------------------------------------------------------
 # Preprocessing Helpers: Model 2 (XGBoost Power Factor)
 # ---------------------------------------------------------------------------
+def decode_power_factor(raw_pf: float) -> Tuple[float, float]:
+    """Normalize meter-encoded PF (1.0-2.0) and physical PF (0.0-1.0) to (model_pf, actual_pf)."""
+    if pd.isna(raw_pf):
+        return float("nan"), float("nan")
+    val = float(raw_pf)
+    if val <= 1.0:
+        return val + 1.0, round(val, 4)
+    return val, round(val - 1.0, 4)
+
+
+def _normalize_optional_physical_pf(val: Optional[float], fallback: float) -> float:
+    """Convert an optional PF/lag input to physical scale (0.0-1.0), defaulting to fallback."""
+    if val is None or pd.isna(val):
+        return fallback
+    fval = float(val)
+    return round(fval - 1.0, 4) if fval > 1.0 else fval
+
+
 def preprocess_power_reading(reading: PowerReading) -> Tuple[pd.DataFrame, float, float]:
     """
-    Transforms a single PowerReading into the exact 12-feature DataFrame
+    Transforms a single PowerReading into the exact 20-feature DataFrame
     expected by the final_model pipeline. Returns (df, actual_pf, qp_ratio).
     """
     # 1. Resolve Active Power
@@ -702,13 +769,7 @@ def preprocess_power_reading(reading: PowerReading) -> Tuple[pd.DataFrame, float
             detail="Power factor required: provide Total_Power_Factor or FP_T",
         )
 
-    # Training data encoded PF with +1 offset (meter scale [1.0, 2.0])
-    if raw_pf <= 1.0:
-        model_pf = raw_pf + 1.0
-        actual_pf = round(raw_pf, 4)
-    else:
-        model_pf = raw_pf
-        actual_pf = round(raw_pf - 1.0, 4)
+    model_pf, actual_pf = decode_power_factor(float(raw_pf))
 
     # 4. Resolve Frequency
     freq = reading.Freq if reading.Freq is not None else reading.Frec
@@ -732,7 +793,25 @@ def preprocess_power_reading(reading: PowerReading) -> Tuple[pd.DataFrame, float
     else:
         qp_ratio = float(reactive_power / (abs(active_power) + 1e-9))
 
-    df = pd.DataFrame([{
+    # 7. Resolve temporal PF lag & rolling features (physical 0.0-1.0 scale)
+    pf_lag1 = _normalize_optional_physical_pf(reading.pf_lag1, actual_pf)
+    pf_lag2 = _normalize_optional_physical_pf(reading.pf_lag2, actual_pf)
+    pf_lag3 = _normalize_optional_physical_pf(reading.pf_lag3, actual_pf)
+    pf_lag6 = _normalize_optional_physical_pf(reading.pf_lag6, actual_pf)
+    pf_roll_mean6 = _normalize_optional_physical_pf(reading.pf_roll_mean6, actual_pf)
+    pf_roll_min6 = _normalize_optional_physical_pf(reading.pf_roll_min6, actual_pf)
+    low_count6 = (
+        float(reading.low_count6)
+        if reading.low_count6 is not None
+        else (6.0 if actual_pf < POWER_PF_FAULT_LIMIT else 0.0)
+    )
+    pf_delta = (
+        float(reading.pf_delta)
+        if reading.pf_delta is not None
+        else round(actual_pf - pf_lag1, 6)
+    )
+
+    row_data = {
         "hour": hour,
         "volt_A": float(reading.volt_A),
         "volt_B": float(reading.volt_B),
@@ -745,16 +824,53 @@ def preprocess_power_reading(reading: PowerReading) -> Tuple[pd.DataFrame, float
         "Total_Power_Factor": float(model_pf),
         "Freq": float(freq),
         "Q_P_ratio": round(qp_ratio, 6),
-    }], columns=POWER_REQUIRED_FEATURES)
+        "pf_lag1": pf_lag1,
+        "pf_lag2": pf_lag2,
+        "pf_lag3": pf_lag3,
+        "pf_lag6": pf_lag6,
+        "pf_roll_mean6": pf_roll_mean6,
+        "pf_roll_min6": pf_roll_min6,
+        "low_count6": low_count6,
+        "pf_delta": pf_delta,
+    }
+    df = pd.DataFrame([row_data], columns=get_power_features())
 
     return df, actual_pf, qp_ratio
+
+
+def _compute_temporal_pf_features(df: pd.DataFrame, pf_actual_series: pd.Series) -> pd.DataFrame:
+    """
+    Compute the 8 temporal PF lag and rolling features in chronological order
+    (using Timestamp when available) and restore the original DataFrame index.
+    """
+    work = pd.DataFrame({"pf_actual": pf_actual_series}, index=df.index)
+
+    if "Timestamp" in df.columns:
+        ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+        if ts.notna().any():
+            work["_ts"] = ts
+            work = work.sort_values("_ts", kind="stable")
+
+    pf_s = work["pf_actual"]
+    is_low = (pf_s < POWER_PF_FAULT_LIMIT).astype(float).where(pf_s.notna())
+
+    work["pf_lag1"] = pf_s.shift(1)
+    work["pf_lag2"] = pf_s.shift(2)
+    work["pf_lag3"] = pf_s.shift(3)
+    work["pf_lag6"] = pf_s.shift(6)
+    work["pf_roll_mean6"] = pf_s.rolling(6, min_periods=3).mean()
+    work["pf_roll_min6"] = pf_s.rolling(6, min_periods=3).min()
+    work["low_count6"] = is_low.rolling(6, min_periods=3).sum()
+    work["pf_delta"] = pf_s - work["pf_lag1"]
+
+    return work.reindex(df.index)[POWER_TEMPORAL_FEATURES]
 
 
 def prepare_power_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[float], List[float]]:
     """
     Standardizes a batch DataFrame of power readings (from CSV or Excel),
-    handling hardware column renames, hour derivation, Q/P ratio, and PF offset.
-    Returns (model_ready_df, actual_pfs, qp_ratios).
+    handling hardware column renames, hour derivation, Q/P ratio, PF offset,
+    and temporal PF lag/rolling features. Returns (model_ready_df, actual_pfs, qp_ratios).
     """
     df = df.copy()
 
@@ -793,27 +909,43 @@ def prepare_power_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[float]
 
     # Calculate Q_P_ratio
     if "Q_P_ratio" not in df.columns:
-        df["Q_P_ratio"] = df["Total_Reactive_Power"] / (df["Total_Active_Power"].abs() + 1e-9)
+        active_num = pd.to_numeric(df["Total_Active_Power"], errors="coerce")
+        reactive_num = pd.to_numeric(df["Total_Reactive_Power"], errors="coerce")
+        df["Q_P_ratio"] = reactive_num / (active_num.abs() + 1e-9)
 
     # Decode and normalize Power Factor
-    raw_pfs = df["Total_Power_Factor"].astype(float).values
-    actual_pfs = []
-    model_pfs = []
-    for pf in raw_pfs:
-        if pf <= 1.0:
-            model_pfs.append(pf + 1.0)
-            actual_pfs.append(round(pf, 4))
-        else:
-            model_pfs.append(pf)
-            actual_pfs.append(round(pf - 1.0, 4))
+    raw_pfs = pd.to_numeric(df["Total_Power_Factor"], errors="coerce")
+    decoded = [decode_power_factor(v) for v in raw_pfs]
+    model_pfs = [m_pf for m_pf, _ in decoded]
+    actual_pfs_raw = [a_pf for _, a_pf in decoded]
 
     df["Total_Power_Factor"] = model_pfs
-    qp_ratios = [round(float(x), 4) for x in df["Q_P_ratio"].values]
+    pf_actual_series = pd.Series(actual_pfs_raw, index=df.index, dtype=float)
 
-    # Select and order exact 12 features
-    model_df = df[POWER_REQUIRED_FEATURES].copy()
-    for col in POWER_REQUIRED_FEATURES:
-        model_df[col] = pd.to_numeric(model_df[col], errors="coerce").fillna(0.0)
+    # Compute missing temporal PF features while preserving any explicitly supplied columns
+    missing_temporal = [c for c in POWER_TEMPORAL_FEATURES if c not in df.columns]
+    if missing_temporal:
+        computed_temporal = _compute_temporal_pf_features(df, pf_actual_series)
+        for col in missing_temporal:
+            df[col] = computed_temporal[col]
+
+    # Normalize any meter-encoded (> 1.0) explicit PF lag/rolling columns to physical scale
+    for col in ("pf_lag1", "pf_lag2", "pf_lag3", "pf_lag6", "pf_roll_mean6", "pf_roll_min6"):
+        if col in df.columns:
+            s = pd.to_numeric(df[col], errors="coerce")
+            df[col] = np.where(s > 1.0, s - 1.0, s)
+
+    actual_pfs = [0.0 if pd.isna(x) else round(float(x), 4) for x in actual_pfs_raw]
+    qp_ratios = [
+        0.0 if (pd.isna(x) or np.isinf(x)) else round(float(x), 4)
+        for x in pd.to_numeric(df["Q_P_ratio"], errors="coerce").values
+    ]
+
+    # Select and order exact expected features; preserve NaN so pipeline imputer uses training medians
+    expected_features = get_power_features()
+    model_df = df[expected_features].copy()
+    for col in expected_features:
+        model_df[col] = pd.to_numeric(model_df[col], errors="coerce")
 
     return model_df, actual_pfs, qp_ratios
 
@@ -844,7 +976,8 @@ def root() -> Dict[str, Any]:
                 "framework": "XGBoost + Scikit-Learn Pipeline",
                 "purpose": "Predictive Low Power Factor (< 0.90) risk forecasting (3 hours ahead)",
                 "loaded": m2_ready,
-                "default_threshold": DEFAULT_POWER_THRESHOLD,
+                "default_threshold": get_power_threshold(),
+                "features_count": len(get_power_features()),
             },
         },
         "docs_url": "/docs",
@@ -893,7 +1026,8 @@ def health_check() -> Dict[str, Any]:
                 "loaded": m2_ready,
                 "file": model_container.power_model_path.name if model_container.power_model_path else None,
                 "error": model_container.power_model_error,
-                "features_count": len(POWER_REQUIRED_FEATURES),
+                "features_count": len(get_power_features()),
+                "default_threshold": get_power_threshold(),
             },
         },
     }
@@ -1183,7 +1317,7 @@ def predict_power_single(reading: PowerReading):
     """
     model = get_power_factor_model()
     df, actual_pf, qp_ratio = preprocess_power_reading(reading)
-    threshold = reading.threshold if reading.threshold is not None else DEFAULT_POWER_THRESHOLD
+    threshold = get_power_threshold(reading.threshold)
 
     try:
         prob = float(model.predict_proba(df)[0][1])
@@ -1237,7 +1371,7 @@ def predict_power_batch(batch: PowerBatchRequest):
         )
 
     model = get_power_factor_model()
-    threshold = batch.threshold if batch.threshold is not None else DEFAULT_POWER_THRESHOLD
+    threshold = get_power_threshold(batch.threshold)
 
     dfs = []
     meta = []
@@ -1308,7 +1442,7 @@ def predict_power_batch(batch: PowerBatchRequest):
 )
 async def predict_power_from_file(
     file: UploadFile = File(...),
-    threshold: float = Query(DEFAULT_POWER_THRESHOLD, description="Decision probability threshold (0.0 - 1.0)"),
+    threshold: Optional[float] = Query(None, description="Decision probability threshold (0.0 - 1.0). Defaults to model threshold (0.28)."),
 ):
     """
     Upload a power monitoring file (.csv or .xlsx) to evaluate Low Power Factor risk across all records.
@@ -1321,6 +1455,7 @@ async def predict_power_from_file(
         )
 
     model = get_power_factor_model()
+    threshold_val = get_power_threshold(threshold)
 
     try:
         content = await file.read()
@@ -1351,7 +1486,7 @@ async def predict_power_from_file(
 
     for i in range(total):
         p_val = float(probs[i])
-        is_risk = p_val >= threshold
+        is_risk = p_val >= threshold_val
         p_pct = round(p_val * 100.0, 2)
         all_prob_pcts.append(p_pct)
 

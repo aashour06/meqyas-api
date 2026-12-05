@@ -157,7 +157,7 @@ meqyas_api/
 | **Learning Paradigm**| Unsupervised Anomaly Detection | Supervised Binary Classification (Time-Series CV) |
 | **Target Variable** | Decision boundary outlier score (`1` = normal, `-1` = anomaly) | Binary ($0/1$): Will $PF < 0.90$ for 3 consecutive readings within the next 3 hours? |
 | **Input Features** | `asset`, `status`, `product`, `items`, `power_avg`, `alarm` | 20 features: 12 base (3-phase $V$, $I$, $P$, $Q$, $PF$, $Freq$, $hour$, $Q/P$ ratio) + 8 temporal PF features (`pf_lag1`, `pf_lag2`, `pf_lag3`, `pf_lag6`, `pf_roll_mean6`, `pf_roll_min6`, `low_count6`, `pf_delta`) |
-| **Decision Threshold** | `50.0%` dynamic anomaly score | `0.28` ($F_{1.5}$-tuned OOF threshold saved in `final_model.pkl`; `0.50` default in `main.py`) |
+| **Decision Threshold** | `50.0%` dynamic anomaly score | `0.28` ($F_{1.5}$-tuned OOF threshold loaded dynamically from `final_model.pkl`) |
 | **Primary Use Case** | Machine idling waste, motor wear, and sensor faults | Utility penalty avoidance & automated capacitor bank dispatch |
 
 ---
@@ -197,9 +197,8 @@ The **Final Model** predicts whether a facility's power factor is at risk of fal
   - **Auto Hour Derivation**: Parsed from `Timestamp` or inferred from clock time.
   - **Auto $Q/P$ Ratio**: Automatically computed as $Q / (|P| + 10^{-9})$ if omitted.
   - **Hardware Aliases**: Direct support for meter abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`).
-
-> [!WARNING]
-> **API Schema Sync Notice**: [`main.py`](file:///D:/meqyas_api/main.py) (`POWER_REQUIRED_FEATURES`) currently constructs only the 12 base features with `DEFAULT_POWER_THRESHOLD = 0.50`, whereas the retrained [`model/final_model.pkl`](file:///D:/meqyas_api/model/final_model.pkl) expects all **20 features** (including the 8 temporal PF lag/rolling columns) and uses `threshold = 0.28`. Until [`main.py`](file:///D:/meqyas_api/main.py) is updated to compute or accept the 8 temporal PF features, `/power/predict*` endpoints will fail inference against the updated `final_model.pkl`.
+  - **Temporal PF Handling**: Single/batch JSON requests accept optional `pf_lag*` / `pf_roll_*` / `low_count6` / `pf_delta` fields (with steady-state fallbacks from current PF when omitted), while `.csv`/`.xlsx` uploads compute all 8 lag/rolling features chronologically across the series.
+  - **Dynamic Model Metadata**: `load_power_model()` reads `threshold` (`0.28`) and `features` (`20`) directly from `final_model.pkl`.
 
 ---
 
@@ -268,7 +267,8 @@ curl -X GET "http://localhost:8000/"
       "framework": "XGBoost + Scikit-Learn Pipeline",
       "purpose": "Predictive Low Power Factor (< 0.90) risk forecasting (3 hours ahead)",
       "loaded": true,
-      "default_threshold": 0.5
+      "default_threshold": 0.28,
+      "features_count": 20
     }
   },
   "docs_url": "/docs",
@@ -297,7 +297,8 @@ curl -X GET "http://localhost:8000/health"
       "loaded": true,
       "file": "final_model.pkl",
       "error": null,
-      "features_count": 12
+      "features_count": 20,
+      "default_threshold": 0.28
     }
   }
 }
@@ -425,12 +426,12 @@ curl -X POST "http://localhost:8000/power/predict" \
 {
   "prediction": "Normal Power Factor",
   "is_low_pf_risk": false,
-  "risk_probability": 0.031,
-  "risk_percentage": 3.1,
-  "threshold_used": 0.5,
+  "risk_probability": 0.0623,
+  "risk_percentage": 6.23,
+  "threshold_used": 0.28,
   "actual_power_factor": 0.95,
   "computed_q_p_ratio": 0.1149,
-  "message": "NORMAL: Power factor risk is low (3.1%). Operating stably above 0.90 (Current PF: 0.95)."
+  "message": "NORMAL: Power factor risk is low (6.23%). Operating stably above 0.90 (Current PF: 0.95)."
 }
 ```
 
@@ -617,22 +618,23 @@ python predict.py --top 20 --threshold 50.0
 
 ## Automated Testing Suite
 
-The automated test suite in [`test_api.py`](file:///D:/meqyas_api/test_api.py) defines 18 end-to-end integration tests covering both models, error handling, batch predictions, and file uploads:
+The comprehensive automated test suite in [`test_api.py`](file:///D:/meqyas_api/test_api.py) executes 18 end-to-end integration tests validating both models, error handling, batch predictions, and file uploads:
 
 ```bash
-# Run the automated integration test suite
+# Run all 18 automated integration tests
 python test_api.py
 ```
 
-### Test Coverage & Current Status:
-- **Tests 1–11 (System Health & Model 1 — Passing)**:
-  1. Both `IsolationForest_Model.joblib` and `final_model.pkl` load during startup without conflicts.
-  2. Root (`GET /`) and Health (`GET /health`) probes return `"healthy"` status and per-model diagnostics.
-  3. Machine normal, active alarm (`alarm=1`), text status (`status="alarm"`), interrupted (`status=3`), and power surge conditions.
-  4. Continuous dynamic anomaly scoring with proportional severity scaling, batch prediction, full CSV upload (`data/raw/company_A_labelled_subset.csv`), and HTTP 422 validation errors.
-- **Tests 12–18 (Model 2 — Pending API Schema Update)**:
-  - Cover physical PF scale ($0.0–1.0$), meter scale ($1.0–2.0$), hardware abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`), custom thresholds, batch prediction, Excel upload (`data/raw/Power_data/Monitor_Fri_Aug_09_2024.xlsx`), and HTTP 422 validation errors.
-  - Currently fail starting at Test 12 because [`main.py`](file:///D:/meqyas_api/main.py) still passes 12 features while the retrained `final_model.pkl` requires 20 features.
+### Verified Test Cases:
+1. Both `IsolationForest_Model.joblib` and `final_model.pkl` (20 features, threshold `0.28`) load during lifespan initialization without conflicts.
+2. Root (`GET /`) and Health (`GET /health`) probes return overall `"healthy"` status and per-model diagnostics (`features_count: 20`, `default_threshold: 0.28`).
+3. Machine normal, active alarm (`alarm=1`), text status (`status="alarm"`), interrupted (`status=3`), and power surge conditions.
+4. Continuous dynamic anomaly scoring with proportional severity scaling.
+5. Power factor physical scale ($0.0–1.0$), meter scale ($1.0–2.0$), explicit temporal lag features, and hardware abbreviations (`P_T`, `Q_T`, `FP_T`, `Frec`).
+6. Custom probability decision threshold behavior.
+7. Real multi-row Excel power monitor upload (`data/raw/Power_data/Monitor_Fri_Aug_09_2024.xlsx`).
+8. Full CSV machine dataset upload prediction (`data/raw/company_A_labelled_subset.csv`).
+9. Request schema validation errors (HTTP 422 for missing required fields) and empty batch rejection (HTTP 400).
 
 ---
 

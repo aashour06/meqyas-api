@@ -74,6 +74,8 @@ print("Health response:", health_json["status"])
 assert health_json["status"] == "healthy"
 assert health_json["models"]["machine_anomaly_model"]["loaded"] is True
 assert health_json["models"]["power_factor_model"]["loaded"] is True
+assert health_json["models"]["power_factor_model"]["features_count"] == 20
+assert health_json["models"]["power_factor_model"]["default_threshold"] == 0.28
 
 print("\n" + "=" * 70)
 print("3. Testing Model 1: Normal Reading...")
@@ -230,9 +232,37 @@ pdata = rp_norm.json()
 assert pdata["prediction"] == "Normal Power Factor"
 assert pdata["is_low_pf_risk"] is False
 assert pdata["actual_power_factor"] == 0.95
+assert pdata["threshold_used"] == 0.28
 assert isinstance(pdata["risk_probability"], float)
 print(f"Risk probability: {pdata['risk_percentage']}%")
 print(">>> Power Factor normal reading test PASSED")
+
+# Also verify low PF reading with explicit degraded temporal lags triggers risk alert
+power_low = {
+    "volt_A": 124.0,
+    "volt_B": 123.5,
+    "volt_C": 124.2,
+    "I_A": 0.85,
+    "I_B": 0.90,
+    "I_C": 0.80,
+    "Total_Active_Power": 0.040,
+    "Total_Reactive_Power": 0.090,
+    "Total_Power_Factor": 0.70,
+    "Freq": 59.95,
+    "hour": 16,
+    "pf_lag1": 0.74,
+    "pf_lag2": 0.78,
+    "pf_lag3": 0.82,
+    "pf_lag6": 0.88,
+    "pf_roll_mean6": 0.80,
+    "pf_roll_min6": 0.70,
+    "low_count6": 6,
+}
+rp_low = client.post("/power/predict", json=power_low)
+assert rp_low.status_code == 200
+assert rp_low.json()["is_low_pf_risk"] is True
+assert rp_low.json()["prediction"] == "Low Power Factor Risk (Anomaly)"
+print(f"Low PF risk probability: {rp_low.json()['risk_percentage']}% (PASSED)")
 
 print("\n" + "=" * 70)
 print("13. Testing Model 2: Meter-Scale PF Decoding (PF = 1.95)...")
